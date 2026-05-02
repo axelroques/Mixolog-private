@@ -4,6 +4,12 @@ export interface Library {
   track_count: number;
 }
 
+export interface Playlist {
+  id: number;
+  name: string;
+  track_count: number;
+}
+
 export interface Track {
   id: number;
   library_id: number;
@@ -17,6 +23,20 @@ export interface Track {
   favorite: boolean;
   waveform_data: string | null;
   added_at: string;
+  tags?: number[];
+}
+
+export interface Tag {
+  id: number;
+  dimension_id: number;
+  name: string;
+  color: string;
+}
+
+export interface TagDimension {
+  id: number;
+  name: string;
+  tags: Tag[];
 }
 
 export interface HotCue {

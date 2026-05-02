@@ -1,0 +1,2 @@
+essentia>=2.1b6
+numpy>=1.24

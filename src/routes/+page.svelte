@@ -1,21 +1,32 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import type { Library, Track } from "$lib/types";
+  import { confirm } from "@tauri-apps/plugin-dialog"; 
+  import type { Library, Playlist, Track, TagDimension } from "$lib/types";
   import { db } from "$lib/db";
-  import Sidebar from "$lib/components/Sidebar.svelte";
+  import PlaylistTrackList from "$lib/components/PlaylistTrackList.svelte";
   import TrackList from "$lib/components/TrackList.svelte";
   import StudyPanel from "$lib/components/StudyPanel.svelte";
+  import Sidebar from "$lib/components/Sidebar.svelte";
 
   type Tab = "library" | "download";
 
   let tab: Tab = "library";
   let libraries: Library[] = [];
+  let playlists: Playlist[] = []; 
   let activeLibraryId: number | null = null;
-  let tracks: Track[] = [];
+  let activePlaylistId: number | null = null;
+  let libraryTracks: Track[] = [];
+  let playlistTracks: Track[] = [];
   let activeTrack: Track | null = null;
+  let dimensions: TagDimension[] = [];
+  let splitPos = 0.6;
+  let draggingSplit = false;
+  let mainEl: HTMLDivElement;
 
   onMount(async () => {
     await loadLibraries();
+    await loadPlaylists();
+    dimensions = await db.getDimensions();
   });
 
   async function loadLibraries() {
@@ -24,38 +35,112 @@
       await selectLibrary(libraries[0].id);
     }
   }
+  async function loadPlaylists() {
+    playlists = await db.getPlaylists();
+  }
 
   async function selectLibrary(id: number) {
     activeLibraryId = id;
     activeTrack = null;
-    await loadTracks();
+    await loadLibraryTracks();
+  } 
+  async function selectPlaylist(id: number) {
+    if (activePlaylistId === id) {
+      activePlaylistId = null;
+      playlistTracks = [];
+      return;
+    }
+    activePlaylistId = id;
+    await loadPlaylistTracks();
   }
 
-  async function loadTracks() {
+  async function loadLibraryTracks() {
     if (!activeLibraryId) return;
-    tracks = await db.getTracks(activeLibraryId);
+    libraryTracks = await db.getLibraryTracks(activeLibraryId);
+  }
+  async function loadPlaylistTracks() {
+    if (!activePlaylistId) return;
+    playlistTracks = await db.getPlaylistTracks(activePlaylistId);
   }
 
+  // CRUD
   async function handleCreateLibrary(name: string) {
     await db.createLibrary(name);
     await loadLibraries();
   }
-
   async function handleRenameLibrary(id: number, name: string) {
     await db.renameLibrary(id, name);
     await loadLibraries();
   }
-
   async function handleDeleteLibrary(id: number) {
-    if (!confirm("Delete this library and all its tracks?")) return;
+    const ok = await confirm("Delete this library?");
+    if (!ok) return;
     await db.deleteLibrary(id);
-    if (activeLibraryId === id) { activeLibraryId = null; tracks = []; activeTrack = null; }
+    if (activeLibraryId === id) {
+      activeLibraryId = null;
+      libraryTracks = [];
+      activeTrack = null;
+    }
     await loadLibraries();
   }
-
-  async function handleRefresh() {
+  async function handleRefreshLibrary() {
     await loadLibraries();
-    await loadTracks();
+    await loadLibraryTracks();
+  }
+
+  async function handleCreatePlaylist(name: string) {
+    await db.createPlaylist(name);
+    await loadPlaylists();
+  }
+  async function handleRenamePlaylist(id: number, name: string) {
+    await db.renamePlaylist(id, name);
+    await loadPlaylists();
+  }
+  async function handleDeletePlaylist(id: number) {
+    const ok = await confirm("Delete this playlist?");
+    if (!ok) return;
+    await db.deletePlaylist(id);
+    if (activePlaylistId === id) {
+      activePlaylistId = null;
+      playlistTracks = [];
+      activeTrack = null;
+    }
+    await loadPlaylists();
+  }
+  async function handleRefreshPlaylist() {
+    await loadPlaylists();
+    await loadPlaylistTracks();
+  }
+
+  // Playlist actions
+  async function handleAddToPlaylist(track: Track) {
+    if (!activePlaylistId) return;
+    await db.addTrackToPlaylist(activePlaylistId, track.id);
+    await loadPlaylistTracks();
+    await loadPlaylists();
+  }
+
+  async function handleRemoveFromPlaylist(track: Track) {
+    if (!activePlaylistId) return;
+    await db.removeTrackFromPlaylist(activePlaylistId, track.id);
+    await loadPlaylistTracks();
+    await loadPlaylists();
+  }
+
+  // Split pane drag handlers
+  function onSplitMouseDown(e: MouseEvent) {
+    draggingSplit = true;
+    e.preventDefault();
+  }
+
+  function onMouseMove(e: MouseEvent) {
+    if (!draggingSplit || !mainEl) return;
+    const rect = mainEl.getBoundingClientRect();
+    splitPos = Math.min(0.8, Math.max(0.2, (e.clientX - rect.left) / rect.width));
+  }
+
+  function onMouseUp() {
+    draggingSplit = false;
   }
 </script>
 
@@ -83,27 +168,104 @@
   </header>
 
   {#if tab === "library"}
+
     <div class="flex flex-1 overflow-hidden">
       <Sidebar
         {libraries}
-        activeId={activeLibraryId}
-        onSelect={selectLibrary}
-        onCreate={handleCreateLibrary}
-        onRename={handleRenameLibrary}
-        onDelete={handleDeleteLibrary}
+        {playlists}
+        activeLibraryId={activeLibraryId}
+        activePlaylistId={activePlaylistId}
+        activeTrackId={activeTrack?.id ?? null}
+        onSelectLibrary={selectLibrary}
+        onCreateLibrary={handleCreateLibrary}
+        onRenameLibrary={handleRenameLibrary}
+        onDeleteLibrary={handleDeleteLibrary}
+        onSelectPlaylist={selectPlaylist}
+        onCreatePlaylist={handleCreatePlaylist}
+        onRenamePlaylist={handleRenamePlaylist}
+        onDeletePlaylist={handleDeletePlaylist}
+        onTagChange={async () => { dimensions = await db.getDimensions(); }}
+        onTrackTagChange={loadLibraryTracks}
       />
+
       <div class="flex flex-col flex-1 overflow-hidden">
-        <TrackList
-          {tracks}
-          {activeTrack}
-          libraryId={activeLibraryId}
-          onSelect={(t) => (activeTrack = t)}
-          onRefresh={handleRefresh}
-        />
-        <StudyPanel track={activeTrack} allTracks={tracks} />
+
+        <div
+          role="button"
+          tabindex="-1"
+          class="flex flex-1 overflow-hidden"
+          bind:this={mainEl}
+          on:mousemove={onMouseMove}
+          on:mouseup={onMouseUp}
+        >
+
+          <!-- Library pane -->
+          <div class="flex flex-col overflow-hidden" style="width: {activePlaylistId ? splitPos * 100 + '%' : '100%'}">
+            <div class="flex items-center justify-between px-4 py-1.5 bg-bg-2 border-b border-border flex-shrink-0">
+              <span class="text-2xs font-semibold tracking-widest uppercase text-text-3">
+                {libraries.find(l => l.id === activeLibraryId)?.name ?? "Library"}
+              </span>
+              <span class="text-2xs px-2 py-0.5 rounded-full bg-accent-dim text-accent">
+                {libraryTracks.length} tracks
+              </span>
+            </div>
+            <TrackList
+              tracks={libraryTracks}
+              {activeTrack}
+              {dimensions}
+              libraryId={activeLibraryId}
+              activePlaylistId={activePlaylistId}
+              onSelect={(t) => (activeTrack = t)}
+              onRefresh={handleRefreshLibrary}
+              onAddToPlaylist={handleAddToPlaylist}
+            />
+          </div>
+
+          {#if activePlaylistId}
+            <!-- Divider -->
+            <div
+              role="button"
+              aria-label="Resize panes"
+              tabindex="0"
+              class="w-1 bg-bg-3 border-x border-border cursor-col-resize flex-shrink-0 flex flex-col items-center justify-center gap-1 hover:bg-accent transition-colors duration-150"
+              on:mousedown={onSplitMouseDown}
+              on:keydown={(e) => e.key === 'Enter' && onSplitMouseDown(e as any)}
+            >
+              <div class="w-0.5 h-0.5 rounded-full bg-text-3"></div>
+              <div class="w-0.5 h-0.5 rounded-full bg-text-3"></div>
+              <div class="w-0.5 h-0.5 rounded-full bg-text-3"></div>
+            </div>
+
+            <!-- Playlist pane -->
+            <div class="flex flex-col overflow-hidden" style="width: {(1 - splitPos) * 100}%">
+              <div class="flex items-center justify-between px-4 py-1.5 bg-bg-2 border-b border-border flex-shrink-0">
+                <span class="text-2xs font-semibold tracking-widest uppercase text-text-3">
+                  {playlists.find(p => p.id === activePlaylistId)?.name ?? "Playlist"}
+                </span>
+                <span class="text-2xs px-2 py-0.5 rounded-full bg-accent-dim text-accent">
+                  {playlistTracks.length} tracks
+                </span>
+              </div>
+              <PlaylistTrackList
+                tracks={playlistTracks}
+                {activeTrack}
+                {dimensions}
+                playlistId={activePlaylistId}
+                onSelect={(t) => (activeTrack = t)}
+                onRefresh={loadPlaylistTracks}
+                onRemoveFromPlaylist={handleRemoveFromPlaylist}
+              />
+            </div>
+          {/if}
+        </div>
+
+        <StudyPanel track={activeTrack} allTracks={libraryTracks} />
+
       </div>
     </div>
+
   {:else}
+
     <div class="flex-1 flex items-center justify-center">
       <div class="text-center">
         <span class="text-5xl text-text-3">⬇</span>

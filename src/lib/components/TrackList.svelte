@@ -1,13 +1,21 @@
 <script lang="ts">
-  import type { Track } from "$lib/types";
+  import type { Track, TagDimension } from "$lib/types";
   import { formatDuration, CAMELOT } from "$lib/types";
+  import { onMount } from "svelte";
   import { db } from "$lib/db";
 
   export let tracks: Track[] = [];
   export let activeTrack: Track | null = null;
   export let libraryId: number | null = null;
+  export let activePlaylistId: number | null = null;
+  export let dimensions: TagDimension[] = [];
   export let onSelect: (t: Track) => void;
   export let onRefresh: () => void;
+  export let onAddToPlaylist: ((t: Track) => void) | null = null;
+  export let onRemoveFromPlaylist: ((t: Track) => void) | null = null;
+
+  onMount(loadLayout);
+  
 
   // Column config
   type Col = { key: string; label: string; visible: boolean, width: string };
@@ -19,9 +27,10 @@
     { key: "duration", label: "Duration", visible: true, width: "80px" },
     { key: "album", label: "Album", visible: true, width: "140px" },
     { key: "added", label: "Added", visible: true, width: "100px" },
+    { key: "tags", label: "Tags", visible: true, width: "160px" },
   ];
   $: visibleCols = columns.filter(c => c.visible);
-  $: gridTemplate = visibleCols.map(c => c.width).join(" ") + " 32px";
+  $: gridTemplate = visibleCols.map(c => c.width).join(" ") + " 32px" + (onAddToPlaylist ? " 36px" : "");
 
   // Column resize
   let resizing: { index: number; startX: number; startWidth: number } | null = null;
@@ -41,6 +50,7 @@
       if (i === resizing!.index) return { ...col, width: `${newWidth}px` };
       return col;
     });
+    saveLayout()
   }
   function onResizeEnd() {
     resizing = null;
@@ -88,6 +98,50 @@
     return sortDir === "asc" ? cmp : -cmp;
   });
 
+  // Column reordering
+  function moveColumn(index: number, dir: -1 | 1) {
+    const visibleIndexes = columns
+      .map((c, i) => ({ c, i }))
+      .filter(x => x.c.visible)
+      .map(x => x.i);
+
+    const pos = visibleIndexes.indexOf(
+      columns.indexOf(visibleCols[index])
+    );
+    const swapPos = pos + dir;
+    if (swapPos < 0 || swapPos >= visibleIndexes.length) return;
+
+    const fromI = visibleIndexes[pos];
+    const toI = visibleIndexes[swapPos];
+    const copy = [...columns];
+    [copy[fromI], copy[toI]] = [copy[toI], copy[fromI]];
+    columns = copy;
+    saveLayout();
+  }
+
+  // Column layout save
+  const LAYOUT_KEY = "tracklist_layout";
+
+  async function saveLayout() {
+    const layout = columns.map(({ key, visible, width }) => ({ key, visible, width }));
+    await db.setSetting(LAYOUT_KEY, JSON.stringify(layout));
+  }
+
+  async function loadLayout() {
+    const raw = await db.getSetting(LAYOUT_KEY);
+    if (!raw) return;
+    try {
+      const saved: { key: string; visible: boolean; width: string }[] = JSON.parse(raw);
+      const savedMap = Object.fromEntries(saved.map((s, i) => [s.key, { ...s, order: i }]));
+      columns = [...columns]
+        .map(c => savedMap[c.key]
+          ? { ...c, visible: savedMap[c.key].visible, width: savedMap[c.key].width }
+          : c)
+        .sort((a, b) => (savedMap[a.key]?.order ?? 999) - (savedMap[b.key]?.order ?? 999));
+    } catch {}
+  }
+
+  // Context menus
   function onHeaderRightClick(e: MouseEvent) {
     e.preventDefault();
     headerMenuX = e.clientX;
@@ -115,7 +169,7 @@
     const paths = await db.pickAudioFiles();
     for (const path of paths) {
       const name = path.split("/").pop()?.replace(/\.[^.]+$/, "") ?? path;
-      await db.addTrack({ library_id: libraryId, title: name, artist: "", album: "", file_path: path, favorite: false });
+      await db.addTrackToLibrary({ library_id: libraryId, title: name, artist: "", album: "", file_path: path, favorite: false });
     }
     if (paths.length > 0) onRefresh();
   }
@@ -146,7 +200,9 @@
       bind:value={search}
       placeholder="Search tracks, artists…"
     />
-    {#if libraryId}
+    {#if onRemoveFromPlaylist}
+      <!-- playlist pane — no add button -->
+    {:else if libraryId}
       <button
         class="px-3.5 py-1.5 bg-accent border-none rounded-md text-white text-sm cursor-pointer whitespace-nowrap hover:opacity-85 transition-opacity"
         on:click={handleAddTracks}
@@ -168,18 +224,50 @@
         {#each visibleCols as col, i}
           <div
             bind:this={thElements[i]}
-            class="relative px-3 py-2 text-left text-2xs font-semibold tracking-[0.08em] uppercase text-text-3 whitespace-nowrap cursor-pointer hover:text-text-1 select-none transition-colors overflow-hidden flex items-center gap-1"
-            on:click={() => toggleSort(col.key)}
-            on:contextmenu={onHeaderRightClick}
+            class="relative px-3 py-2 text-left text-2xs font-semibold tracking-[0.08em] uppercase text-text-3 whitespace-nowrap select-none overflow-hidden flex items-center gap-1 group/th"
+            style="width: {col.width}; min-width: 60px"
             role="columnheader"
             tabindex="0"
-            on:keydown={(e) => e.key === 'Enter' && toggleSort(col.key)}
             aria-sort={sortKey === col.key ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}
+            on:contextmenu={onHeaderRightClick}
           >
-            {col.label}
-            {#if sortKey === col.key}
-              <span class="text-accent">{sortDir === "asc" ? "↑" : "↓"}</span>
+            <!-- Left arrow -->
+            {#if i > 0}
+              <button
+                title="Move column left"
+                class="opacity-0 group-hover/th:opacity-100 bg-transparent border-none text-text-3 hover:text-text-1 cursor-pointer p-0 text-xs leading-none transition-opacity"
+                on:click|stopPropagation={() => moveColumn(i, -1)}
+              >◀</button>
+            {:else}
+              <span class="w-3"></span>
             {/if}
+
+            <!-- Label + sort -->
+            <span
+              class="flex-1 flex items-center gap-1 cursor-pointer hover:text-text-1 transition-colors"
+              role="button"
+              tabindex="0"
+              on:click={() => toggleSort(col.key)}
+              on:keydown={(e) => e.key === 'Enter' && toggleSort(col.key)}
+            >
+              {col.label}
+              {#if sortKey === col.key}
+                <span class="text-accent">{sortDir === "asc" ? "↑" : "↓"}</span>
+              {/if}
+            </span>
+
+            <!-- Right arrow -->
+            {#if i < visibleCols.length - 1}
+              <button
+                title="Move column right"
+                class="opacity-0 group-hover/th:opacity-100 bg-transparent border-none text-text-3 hover:text-text-1 cursor-pointer p-0 text-xs leading-none transition-opacity"
+                on:click|stopPropagation={() => moveColumn(i, 1)}
+              >▶</button>
+            {:else}
+              <span class="w-3"></span>
+            {/if}
+
+            <!-- Resize handle -->
             <button
               tabindex="-1"
               aria-label="Resize column"
@@ -230,9 +318,25 @@
                   {track.album ?? "—"}
                 {:else if col.key === "added"}
                   {formatAdded(track.added_at)}
+                {:else if col.key === "tags"}
+                  <div class="flex flex-wrap gap-1">
+                    {#each (track.tags ?? []) as tagId}
+                      {#each dimensions as dim}
+                        {#each dim.tags as tag}
+                          {#if tag.id === tagId}
+                            <span
+                              class="px-1.5 py-0.5 rounded-full text-[10px] font-medium border"
+                              style="background:{tag.color}; border-color:{tag.color}; color:#111318"
+                            >{tag.name}</span>
+                          {/if}
+                        {/each}
+                      {/each}
+                    {/each}
+                  </div>
                 {/if}
               </div>
             {/each}
+
             <!-- Favorite star -->
             <div class="px-2 py-[9px] flex items-center justify-center">
               <button
@@ -242,6 +346,17 @@
                 on:click={(e) => handleToggleFavorite(e, track)}
               >★</button>
             </div>
+
+            <!-- Quick send to playlist -->
+            {#if onAddToPlaylist}
+              <div class="px-2 py-[9px] flex items-center justify-center">
+                <button
+                  title="Add to playlist"
+                  class="opacity-0 group-hover:opacity-100 bg-transparent border border-border rounded px-1.5 py-0.5 text-2xs text-text-3 hover:text-accent hover:border-accent cursor-pointer transition-all"
+                  on:click|stopPropagation={() => onAddToPlaylist?.(track)}
+                >→</button>
+              </div>
+            {/if}
           </div>
         {/each}
       {/if}
@@ -267,7 +382,7 @@
       <button
         class="w-full flex items-center gap-2 px-3 py-2 text-sm bg-transparent border-none cursor-pointer text-left transition-colors
           {col.visible ? 'text-text-1' : 'text-text-3'} hover:bg-bg-2"
-        on:click|stopPropagation={() => { col.visible = !col.visible; columns = columns; }}
+        on:click|stopPropagation={() => { col.visible = !col.visible; columns = columns; saveLayout(); }}
       >
         <span class="w-4 text-accent">{col.visible ? "✓" : ""}</span>
         {col.label}
@@ -284,16 +399,36 @@
     class="fixed z-50 bg-bg-3 border border-border rounded-lg shadow-lg py-1 min-w-[140px]"
     style="left:{trackMenuX}px; top:{trackMenuY}px"
     on:click|stopPropagation={() => {}}
-    on:keydown={(e) => {
-      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); }
-    }}
+    on:keydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); }}}
   >
+
+    <!-- Edit -->
     <button
       class="w-full flex items-center gap-2 px-3 py-2 text-sm text-text-2 hover:bg-bg-2 hover:text-text-1 bg-transparent border-none cursor-pointer text-left"
       on:click={() => { /* open edit modal — wire up later */ closeMenus(); }}
     >
       ✎ Edit track
     </button>
+
+    <!-- Playlist actions -->
+    {#if activePlaylistId && onAddToPlaylist}
+      <button
+        class="w-full flex items-center gap-2 px-3 py-2 text-sm text-accent hover:bg-bg-2 bg-transparent border-none cursor-pointer text-left"
+        on:click={() => { if (trackMenuTarget) onAddToPlaylist?.(trackMenuTarget); closeMenus(); }}
+      >
+        → Add to playlist
+      </button>
+    {/if}
+    {#if onRemoveFromPlaylist}
+      <button
+        class="w-full flex items-center gap-2 px-3 py-2 text-sm text-red hover:bg-bg-2 bg-transparent border-none cursor-pointer text-left"
+        on:click={() => { if (trackMenuTarget) onRemoveFromPlaylist?.(trackMenuTarget); closeMenus(); }}
+      >
+        ✕ Remove from playlist
+      </button>
+    {/if}
+
+    <!-- Delete -->
     <button
       class="w-full flex items-center gap-2 px-3 py-2 text-sm text-red hover:bg-bg-2 bg-transparent border-none cursor-pointer text-left"
       on:click={async () => { await db.deleteTrack(trackMenuTarget!.id); closeMenus(); onRefresh(); }}

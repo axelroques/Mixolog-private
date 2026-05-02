@@ -5,12 +5,22 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tokio::sync::Mutex;
 
+mod sidecar;
+use sidecar::{PythonSidecar, SidecarState};
+
 pub struct DbState(pub Arc<Mutex<SqlitePool>>);
 
 // ── Models ────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Library {
+    pub id: i64,
+    pub name: String,
+    pub track_count: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct Playlist {
     pub id: i64,
     pub name: String,
     pub track_count: i64,
@@ -29,7 +39,23 @@ pub struct Track {
     pub duration_secs: Option<f64>,
     pub favorite: bool,
     pub added_at: String,
+    pub tags: Vec<i64>,
     pub waveform_data: Option<String>, // JSON array of amplitude values
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct TagDimension {
+    pub id: i64,
+    pub name: String,
+    pub tags: Vec<Tag>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct Tag {
+    pub id: i64,
+    pub dimension_id: i64,
+    pub name: String,
+    pub color: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -43,6 +69,11 @@ pub struct HotCue {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CreateLibrary {
+    pub name: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CreatePlaylist {
     pub name: String,
 }
 
@@ -71,10 +102,41 @@ pub struct CreateHotCue {
 
 async fn setup_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::query(
+        "CREATE TABLE IF NOT EXISTS settings (
+            key   TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
         "CREATE TABLE IF NOT EXISTS libraries (
             id         INTEGER PRIMARY KEY AUTOINCREMENT,
             name       TEXT NOT NULL,
             created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS playlists (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            name       TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS playlist_tracks (
+            playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+            track_id    INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+            position    INTEGER NOT NULL DEFAULT 0,
+            added_at    TEXT NOT NULL DEFAULT (datetime('now')),
+            PRIMARY KEY (playlist_id, track_id)
         )",
     )
     .execute(pool)
@@ -100,6 +162,37 @@ async fn setup_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     .await?;
 
     sqlx::query(
+        "CREATE TABLE IF NOT EXISTS tag_dimensions (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            name       TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS tags (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            dimension_id INTEGER NOT NULL REFERENCES tag_dimensions(id) ON DELETE CASCADE,
+            name         TEXT NOT NULL,
+            color        TEXT NOT NULL DEFAULT '#1db97a'
+        )",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS track_tags (
+            track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+            tag_id   INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+            PRIMARY KEY (track_id, tag_id)
+        )",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
         "CREATE TABLE IF NOT EXISTS hot_cues (
             id             INTEGER PRIMARY KEY AUTOINCREMENT,
             track_id       INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
@@ -114,7 +207,42 @@ async fn setup_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct AnalysisResult {
+    pub bpm: f64,
+    pub key_note: String,
+    pub camelot: String,
+    pub key_confidence: f64,
+    pub bpm_confidence: f64,
+    pub duration_secs: f64,
+    pub beats: Vec<f64>,
+    pub waveform: Vec<f64>,
+}
+
 // ── Commands ──────────────────────────────────────────────────────────────────
+
+#[tauri::command]
+async fn get_setting(state: State<'_, DbState>, key: String) -> Result<Option<String>, String> {
+    let pool = state.0.lock().await;
+    let row = sqlx::query("SELECT value FROM settings WHERE key = ?")
+        .bind(&key)
+        .fetch_optional(&*pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(row.map(|r| r.get("value")))
+}
+
+#[tauri::command]
+async fn set_setting(state: State<'_, DbState>, key: String, value: String) -> Result<(), String> {
+    let pool = state.0.lock().await;
+    sqlx::query("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+        .bind(&key)
+        .bind(&value)
+        .execute(&*pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
 
 #[tauri::command]
 async fn get_libraries(state: State<'_, DbState>) -> Result<Vec<Library>, String> {
@@ -140,6 +268,26 @@ async fn get_libraries(state: State<'_, DbState>) -> Result<Vec<Library>, String
 }
 
 #[tauri::command]
+async fn get_playlists(state: State<'_, DbState>) -> Result<Vec<Playlist>, String> {
+    let pool = state.0.lock().await;
+    let rows = sqlx::query(
+        "SELECT p.id, p.name, COUNT(pt.track_id) as track_count
+         FROM playlists p
+         LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
+         GROUP BY p.id ORDER BY p.created_at",
+    )
+    .fetch_all(&*pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(rows.iter().map(|r| Playlist {
+        id: r.get("id"),
+        name: r.get("name"),
+        track_count: r.get("track_count"),
+    }).collect())
+}
+
+#[tauri::command]
 async fn create_library(
     state: State<'_, DbState>,
     payload: CreateLibrary,
@@ -160,9 +308,41 @@ async fn create_library(
 }
 
 #[tauri::command]
+async fn create_playlist(
+    state: State<'_, DbState>,
+    payload: CreatePlaylist,
+) -> Result<Playlist, String> {
+    let pool = state.0.lock().await;
+    let id = sqlx::query("INSERT INTO playlists (name) VALUES (?)")
+        .bind(&payload.name)
+        .execute(&*pool)
+        .await
+        .map_err(|e| e.to_string())?
+        .last_insert_rowid();
+
+    Ok(Playlist {
+        id,
+        name: payload.name,
+        track_count: 0,
+    })
+}
+
+#[tauri::command]
 async fn rename_library(state: State<'_, DbState>, id: i64, name: String) -> Result<(), String> {
     let pool = state.0.lock().await;
     sqlx::query("UPDATE libraries SET name = ? WHERE id = ?")
+        .bind(&name)
+        .bind(id)
+        .execute(&*pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn rename_playlist(state: State<'_, DbState>, id: i64, name: String) -> Result<(), String> {
+    let pool = state.0.lock().await;
+    sqlx::query("UPDATE playlists SET name = ? WHERE id = ?")
         .bind(&name)
         .bind(id)
         .execute(&*pool)
@@ -183,7 +363,18 @@ async fn delete_library(state: State<'_, DbState>, id: i64) -> Result<(), String
 }
 
 #[tauri::command]
-async fn get_tracks(state: State<'_, DbState>, library_id: i64) -> Result<Vec<Track>, String> {
+async fn delete_playlist(state: State<'_, DbState>, id: i64) -> Result<(), String> {
+    let pool = state.0.lock().await;
+    sqlx::query("DELETE FROM playlists WHERE id = ?")
+        .bind(id)
+        .execute(&*pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_tracks_from_library(state: State<'_, DbState>, library_id: i64) -> Result<Vec<Track>, String> {
     let pool = state.0.lock().await;
     let rows = sqlx::query("SELECT * FROM tracks WHERE library_id = ? ORDER BY added_at DESC")
         .bind(library_id)
@@ -191,10 +382,17 @@ async fn get_tracks(state: State<'_, DbState>, library_id: i64) -> Result<Vec<Tr
         .await
         .map_err(|e| e.to_string())?;
 
-    Ok(rows
-        .iter()
-        .map(|r| Track {
-            id: r.get("id"),
+    let mut tracks = vec![];
+    for r in rows {
+        let id: i64 = r.get("id");
+        let tag_rows = sqlx::query("SELECT tag_id FROM track_tags WHERE track_id = ?")
+            .bind(id)
+            .fetch_all(&*pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        let tags: Vec<i64> = tag_rows.iter().map(|r| r.get("tag_id")).collect();
+        tracks.push(Track {
+            id,
             library_id: r.get("library_id"),
             title: r.get("title"),
             artist: r.get("artist"),
@@ -206,8 +404,110 @@ async fn get_tracks(state: State<'_, DbState>, library_id: i64) -> Result<Vec<Tr
             favorite: r.get::<i64, _>("favorite") != 0,
             waveform_data: r.get("waveform_data"),
             added_at: r.get("added_at"),
-        })
-        .collect())
+            tags,
+        });
+    }
+    Ok(tracks)
+}
+
+#[tauri::command]
+async fn get_tracks_from_playlist(
+    state: State<'_, DbState>,
+    playlist_id: i64,
+) -> Result<Vec<Track>, String> {
+    let pool = state.0.lock().await;
+    let rows = sqlx::query(
+        "SELECT t.* FROM tracks t
+         INNER JOIN playlist_tracks pt ON pt.track_id = t.id
+         WHERE pt.playlist_id = ?
+         ORDER BY pt.position ASC",
+    )
+    .bind(playlist_id)
+    .fetch_all(&*pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut tracks = vec![];
+    for r in rows {
+        let id: i64 = r.get("id");
+        let tag_rows = sqlx::query("SELECT tag_id FROM track_tags WHERE track_id = ?")
+            .bind(id)
+            .fetch_all(&*pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        let tags: Vec<i64> = tag_rows.iter().map(|r| r.get("tag_id")).collect();
+        tracks.push(Track {
+            id,
+            library_id: r.get("library_id"),
+            title: r.get("title"),
+            artist: r.get("artist"),
+            album: r.get("album"),
+            file_path: r.get("file_path"),
+            bpm: r.get("bpm"),
+            key_note: r.get("key_note"),
+            duration_secs: r.get("duration_secs"),
+            favorite: r.get::<i64, _>("favorite") != 0,
+            waveform_data: r.get("waveform_data"),
+            added_at: r.get("added_at"),
+            tags,
+        });
+    }
+    Ok(tracks)
+}
+
+#[tauri::command]
+async fn reorder_playlist_tracks(
+    state: State<'_, DbState>,
+    playlist_id: i64,
+    track_ids: Vec<i64>,
+) -> Result<(), String> {
+    let pool = state.0.lock().await;
+    for (pos, track_id) in track_ids.iter().enumerate() {
+        sqlx::query("UPDATE playlist_tracks SET position = ? WHERE playlist_id = ? AND track_id = ?")
+            .bind(pos as i64)
+            .bind(playlist_id)
+            .bind(track_id)
+            .execute(&*pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn add_track_to_playlist(
+    state: State<'_, DbState>,
+    playlist_id: i64,
+    track_id: i64,
+) -> Result<(), String> {
+    let pool = state.0.lock().await;
+    sqlx::query(
+        "INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position)
+         VALUES (?, ?, (SELECT COALESCE(MAX(position)+1, 0) FROM playlist_tracks WHERE playlist_id = ?))",
+    )
+    .bind(playlist_id)
+    .bind(track_id)
+    .bind(playlist_id)
+    .execute(&*pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn remove_track_from_playlist(
+    state: State<'_, DbState>,
+    playlist_id: i64,
+    track_id: i64,
+) -> Result<(), String> {
+    let pool = state.0.lock().await;
+    sqlx::query("DELETE FROM playlist_tracks WHERE playlist_id = ? AND track_id = ?")
+        .bind(playlist_id)
+        .bind(track_id)
+        .execute(&*pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -234,7 +534,7 @@ async fn pick_audio_files(app: AppHandle) -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
-async fn add_track(state: State<'_, DbState>, payload: AddTrack) -> Result<Track, String> {
+async fn add_track_to_library(state: State<'_, DbState>, payload: AddTrack) -> Result<Track, String> {
     let pool = state.0.lock().await;
     let id = sqlx::query(
         "INSERT INTO tracks (library_id, title, artist, album, file_path, bpm, key_note, duration_secs, favorite)
@@ -267,6 +567,7 @@ async fn add_track(state: State<'_, DbState>, payload: AddTrack) -> Result<Track
         favorite: payload.favorite,
         waveform_data: None,
         added_at: "now".to_string(),
+        tags: vec![],
     })
 }
 
@@ -295,6 +596,99 @@ async fn delete_track(state: State<'_, DbState>, id: i64) -> Result<(), String> 
         .await
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+// Dimensions / tags
+#[tauri::command]
+async fn get_dimensions(state: State<'_, DbState>) -> Result<Vec<TagDimension>, String> {
+    let pool = state.0.lock().await;
+    let dims = sqlx::query("SELECT * FROM tag_dimensions ORDER BY created_at")
+        .fetch_all(&*pool)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut result = vec![];
+    for d in dims {
+        let id: i64 = d.get("id");
+        let tags = sqlx::query("SELECT * FROM tags WHERE dimension_id = ? ORDER BY name")
+            .bind(id)
+            .fetch_all(&*pool)
+            .await
+            .map_err(|e| e.to_string())?
+            .iter()
+            .map(|r| Tag {
+                id: r.get("id"),
+                dimension_id: r.get("dimension_id"),
+                name: r.get("name"),
+                color: r.get("color"),
+            })
+            .collect();
+        result.push(TagDimension { id, name: d.get("name"), tags });
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+async fn create_dimension(state: State<'_, DbState>, name: String) -> Result<TagDimension, String> {
+    let pool = state.0.lock().await;
+    let id = sqlx::query("INSERT INTO tag_dimensions (name) VALUES (?)")
+        .bind(&name)
+        .execute(&*pool)
+        .await
+        .map_err(|e| e.to_string())?
+        .last_insert_rowid();
+    Ok(TagDimension { id, name, tags: vec![] })
+}
+
+#[tauri::command]
+async fn delete_dimension(state: State<'_, DbState>, id: i64) -> Result<(), String> {
+    let pool = state.0.lock().await;
+    sqlx::query("DELETE FROM tag_dimensions WHERE id = ?")
+        .bind(id).execute(&*pool).await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn create_tag(state: State<'_, DbState>, dimension_id: i64, name: String, color: String) -> Result<Tag, String> {
+    let pool = state.0.lock().await;
+    let id = sqlx::query("INSERT INTO tags (dimension_id, name, color) VALUES (?, ?, ?)")
+        .bind(dimension_id).bind(&name).bind(&color)
+        .execute(&*pool).await.map_err(|e| e.to_string())?
+        .last_insert_rowid();
+    Ok(Tag { id, dimension_id, name, color })
+}
+
+#[tauri::command]
+async fn delete_tag(state: State<'_, DbState>, id: i64) -> Result<(), String> {
+    let pool = state.0.lock().await;
+    sqlx::query("DELETE FROM tags WHERE id = ?")
+        .bind(id).execute(&*pool).await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_track_tags(state: State<'_, DbState>, track_id: i64) -> Result<Vec<i64>, String> {
+    let pool = state.0.lock().await;
+    let rows = sqlx::query("SELECT tag_id FROM track_tags WHERE track_id = ?")
+        .bind(track_id).fetch_all(&*pool).await.map_err(|e| e.to_string())?;
+    Ok(rows.iter().map(|r| r.get("tag_id")).collect())
+}
+
+#[tauri::command]
+async fn toggle_track_tag(state: State<'_, DbState>, track_id: i64, tag_id: i64) -> Result<bool, String> {
+    let pool = state.0.lock().await;
+    let exists: bool = sqlx::query("SELECT 1 FROM track_tags WHERE track_id = ? AND tag_id = ?")
+        .bind(track_id).bind(tag_id).fetch_optional(&*pool).await
+        .map_err(|e| e.to_string())?.is_some();
+    if exists {
+        sqlx::query("DELETE FROM track_tags WHERE track_id = ? AND tag_id = ?")
+            .bind(track_id).bind(tag_id).execute(&*pool).await.map_err(|e| e.to_string())?;
+        Ok(false)
+    } else {
+        sqlx::query("INSERT INTO track_tags (track_id, tag_id) VALUES (?, ?)")
+            .bind(track_id).bind(tag_id).execute(&*pool).await.map_err(|e| e.to_string())?;
+        Ok(true)
+    }
 }
 
 #[tauri::command]
@@ -356,6 +750,121 @@ async fn delete_hot_cue(state: State<'_, DbState>, id: i64) -> Result<(), String
     Ok(())
 }
 
+// ── Analysis commands ─────────────────────────────────────────────────────────
+ 
+#[tauri::command]
+async fn analyse_track(
+    state: State<'_, DbState>,
+    sidecar: State<'_, SidecarState>,
+    track_id: i64,
+) -> Result<AnalysisResult, String> {
+    let file_path = {
+        let pool = state.0.lock().await;
+        let row = sqlx::query("SELECT file_path FROM tracks WHERE id = ?")
+            .bind(track_id)
+            .fetch_one(&*pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        row.get::<String, _>("file_path")
+    };
+ 
+    let result = {
+        let mut sc = sidecar.0.lock().await;
+        let sc = sc.as_mut().ok_or("Sidecar not running")?;
+        sc.call("analyse", serde_json::json!({ "path": file_path, "waveform_samples": 1000 }))?
+    };
+ 
+    let analysis: AnalysisResult =
+        serde_json::from_value(result).map_err(|e| e.to_string())?;
+ 
+    {
+        let pool = state.0.lock().await;
+        let waveform_json = serde_json::to_string(&analysis.waveform).map_err(|e| e.to_string())?;
+        let beats_json = serde_json::to_string(&analysis.beats).map_err(|e| e.to_string())?;
+        sqlx::query(
+            "UPDATE tracks SET bpm = ?, key_note = ?, duration_secs = ?, waveform_data = ?, beats_data = ? WHERE id = ?",
+        )
+        .bind(analysis.bpm)
+        .bind(&analysis.key_note)
+        .bind(analysis.duration_secs)
+        .bind(&waveform_json)
+        .bind(&beats_json)
+        .bind(track_id)
+        .execute(&*pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+ 
+    Ok(analysis)
+}
+ 
+#[tauri::command]
+async fn analyse_batch(
+    state: State<'_, DbState>,
+    sidecar: State<'_, SidecarState>,
+    track_ids: Vec<i64>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let paths: Vec<(i64, String)> = {
+        let pool = state.0.lock().await;
+        let mut result = vec![];
+        for id in &track_ids {
+            let row = sqlx::query("SELECT file_path FROM tracks WHERE id = ?")
+                .bind(id)
+                .fetch_one(&*pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            result.push((*id, row.get::<String, _>("file_path")));
+        }
+        result
+    };
+ 
+    let path_list: Vec<&str> = paths.iter().map(|(_, p)| p.as_str()).collect();
+ 
+    let result = {
+        let mut sc = sidecar.0.lock().await;
+        let sc = sc.as_mut().ok_or("Sidecar not running")?;
+        sc.call("analyse_batch", serde_json::json!({ "paths": path_list, "waveform_samples": 1000 }))?
+    };
+ 
+    let results_arr = result["results"]
+        .as_array()
+        .ok_or("Invalid batch response")?
+        .clone();
+ 
+    {
+        let pool = state.0.lock().await;
+        for (i, item) in results_arr.iter().enumerate() {
+            if item["ok"].as_bool().unwrap_or(false) {
+                let track_id = paths[i].0;
+                let data = &item["data"];
+                let waveform_json = serde_json::to_string(&data["waveform"]).unwrap_or_default();
+                let beats_json = serde_json::to_string(&data["beats"]).unwrap_or_default();
+                let _ = sqlx::query(
+                    "UPDATE tracks SET bpm = ?, key_note = ?, duration_secs = ?, waveform_data = ?, beats_data = ? WHERE id = ?",
+                )
+                .bind(data["bpm"].as_f64())
+                .bind(data["key_note"].as_str())
+                .bind(data["duration_secs"].as_f64())
+                .bind(&waveform_json)
+                .bind(&beats_json)
+                .bind(track_id)
+                .execute(&*pool)
+                .await;
+            }
+        }
+    }
+ 
+    Ok(results_arr)
+}
+ 
+#[tauri::command]
+async fn sidecar_ping(sidecar: State<'_, SidecarState>) -> Result<bool, String> {
+    let mut sc = sidecar.0.lock().await;
+    let sc = sc.as_mut().ok_or("Sidecar not running")?;
+    sc.call("ping", serde_json::json!({}))?;
+    Ok(true)
+}
+
 // ── App entry ─────────────────────────────────────────────────────────────────
 
 pub fn run() {
@@ -383,18 +892,20 @@ pub fn run() {
         })
         .plugin(tauri_plugin_dialog::init()) 
         .invoke_handler(tauri::generate_handler![
-            get_libraries,
-            create_library,
-            rename_library,
-            delete_library,
+            get_setting, set_setting, 
+            get_libraries, create_library, rename_library, delete_library,
+            get_playlists, create_playlist, rename_playlist, delete_playlist,
             pick_audio_files,
-            get_tracks,
-            add_track,
+            get_tracks_from_library, get_tracks_from_playlist,
+            add_track_to_library, add_track_to_playlist,
             toggle_favorite,
-            delete_track,
-            get_hot_cues,
-            add_hot_cue,
-            delete_hot_cue,
+            reorder_playlist_tracks,
+            delete_track, remove_track_from_playlist,
+            get_dimensions, create_dimension, delete_dimension,
+            create_tag, delete_tag,
+            get_track_tags, toggle_track_tag,
+            get_hot_cues, add_hot_cue, delete_hot_cue,
+            analyse_track, analyse_batch, sidecar_ping,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
