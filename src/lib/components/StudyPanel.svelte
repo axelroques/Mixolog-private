@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { convertFileSrc } from "@tauri-apps/api/core";
+  import { onDestroy } from "svelte";
   import type { Track, HotCue } from "$lib/types";
   import { formatDuration, relatedTracks, CAMELOT, CUE_COLORS } from "$lib/types";
   import { db } from "$lib/db";
@@ -8,21 +10,169 @@
   export let allTracks: Track[] = [];
   export let onTrackUpdated: () => void = () => {};
 
-  let hotCues: HotCue[] = [];
-  let playhead = 0;
-  let addingCue = false;
-  let newCueLabel = "";
-  let newCueSecs = "";
-  let newCueColor = CUE_COLORS[0];
+    // ── Analysis state ────────────────────────────────────────────────────────
   let analysing = false;
   let analysisError: string | null = null;
 
-  $: if (track) loadCues(track.id);
-  $: waveform = track?.waveform_data ? JSON.parse(track.waveform_data) : [];
-  $: related = track ? relatedTracks(track, allTracks) : [];
-  $: camelot = track?.key_note ? CAMELOT[track.key_note]?.label : null;
-  $: needsAnalysis = track && !track.bpm && !track.key_note;
+  // ── Audio engine ──────────────────────────────────────────────────────────
+  let audio: HTMLAudioElement | null = null;
+  let playing = false;
+  let currentTime = 0;  // seconds
+  let rafId: number;
 
+  // ── Waveform / view state ─────────────────────────────────────────────────
+  let zoom = 1;
+  let scrollRatio = 0;
+
+  // ── Hot cues ──────────────────────────────────────────────────────────────
+  let hotCues: HotCue[] = [];
+  let addingCue = false;
+  let newCueLabel = "";
+  let newCueColor = CUE_COLORS[0];
+
+  // ── Derived ───────────────────────────────────────────────────────────────
+  $: waveform = track?.waveform_data ? JSON.parse(track.waveform_data) : [];
+  $: beats    = track?.beats_data    ? JSON.parse(track.beats_data)    : [];
+  $: related  = track ? relatedTracks(track, allTracks) : [];
+  $: camelot  = track?.key_note ? CAMELOT[track.key_note]?.label : null;
+  $: needsAnalysis = track && !track.bpm && !track.waveform_data;
+  $: playheadRatio = (track?.duration_secs && track.duration_secs > 0)
+    ? currentTime / track.duration_secs : 0;
+
+  // Keep scroll centred on playhead while playing
+  $: if (playing) keepPlayheadVisible();
+
+  // Reload everything when track changes
+  $: if (track) onTrackChange(track);
+
+  function onTrackChange(t: Track) {
+    stopAudio();
+    analysisError = null;
+    zoom = 1;
+    scrollRatio = 0;
+    loadCues(t.id);
+    if (t.file_path) loadAudio(t.file_path);
+  }
+
+  // ── Audio ─────────────────────────────────────────────────────────────────
+  function loadAudio(path: string) {
+    if (audio) { audio.pause(); audio.src = ""; }
+    audio = new Audio();
+    audio.src = convertFileSrc(path);
+    audio.preload = "auto";
+    audio.addEventListener("timeupdate", () => { currentTime = audio!.currentTime; });
+    audio.addEventListener("ended", () => { playing = false; });
+    audio.addEventListener("error", (e) => {
+      console.error("Audio error:", audio?.error?.message, e);
+    });
+    currentTime = 0;
+    playing = false;
+  }
+
+  function togglePlay() {
+    if (!audio) return;
+    if (playing) {
+      audio.pause();
+      playing = false;
+    } else {
+      audio.play().then(() => {
+        playing = true;
+      }).catch((e) => {
+        console.error("Playback failed:", e);
+        playing = false;
+      });
+    }
+  }
+
+  function seekTo(ratio: number) {
+    if (!audio || !track?.duration_secs) return;
+    const t = ratio * track.duration_secs;
+    audio.currentTime = t;
+    currentTime = t;
+  }
+
+  function skipBeats(n: number) {
+    if (!audio || !track?.duration_secs || beats.length === 0) return;
+    const now = audio.currentTime;
+    // Find current beat index
+    let idx = beats.findIndex((b: number) => b > now) - 1;
+    idx = Math.max(0, idx);
+    const target = beats[Math.min(Math.max(0, idx + n), beats.length - 1)];
+    audio.currentTime = target;
+    currentTime = target;
+  }
+
+  function keepPlayheadVisible() {
+    if (!track?.duration_secs) return;
+    const windowSize = 1 / zoom;
+    const visEnd = scrollRatio + windowSize;
+    // If playhead is near the right edge, scroll forward
+    if (playheadRatio > visEnd - windowSize * 0.1) {
+      scrollRatio = Math.min(1 - windowSize, playheadRatio - windowSize * 0.1);
+    }
+    // If playhead is behind the left edge, scroll back
+    if (playheadRatio < scrollRatio) {
+      scrollRatio = Math.max(0, playheadRatio - windowSize * 0.05);
+    }
+  }
+
+  function stopAudio() {
+    if (audio) { audio.pause(); audio.src = ""; audio = null; }
+    playing = false;
+    currentTime = 0;
+  }
+
+  onDestroy(stopAudio);
+
+  // ── Zoom ──────────────────────────────────────────────────────────────────
+  function setZoom(z: number) {
+    const newZoom = Math.max(1, Math.min(32, z));
+    // Keep playhead centred when zooming
+    const windowSize = 1 / newZoom;
+    scrollRatio = Math.max(0, Math.min(1 - windowSize, playheadRatio - windowSize / 2));
+    zoom = newZoom;
+  }
+
+  function onWheelZoom(e: WheelEvent) {
+    e.preventDefault();
+    const delta = e.deltaY > 0 ? -0.5 : 0.5;
+    setZoom(zoom + delta * zoom * 0.2);
+  }
+
+  // ── Hot cues ──────────────────────────────────────────────────────────────
+  async function loadCues(id: number) {
+    hotCues = await db.getHotCues(id);
+  }
+
+  async function handleAddCueAtPlayhead() {
+    if (!track || !newCueLabel.trim()) return;
+    await db.addHotCue({
+      track_id: track.id,
+      label: newCueLabel.trim(),
+      position_secs: currentTime,
+      color: newCueColor,
+    });
+    newCueLabel = "";
+    newCueColor = CUE_COLORS[hotCues.length % CUE_COLORS.length];
+    addingCue = false;
+    await loadCues(track.id);
+  }
+
+  async function handleDeleteCue(id: number) {
+    await db.deleteHotCue(id);
+    if (track) await loadCues(track.id);
+  }
+
+  function jumpToCue(cue: HotCue) {
+    if (!audio || !track?.duration_secs) return;
+    audio.currentTime = cue.position_secs;
+    currentTime = cue.position_secs;
+    if (!playing) {
+      audio.play().then(() => { playing = true; }).catch(console.error);
+    }
+  }
+
+  // ── Analysis ──────────────────────────────────────────────────────────────
   async function handleAnalyse() {
     if (!track) return;
     analysing = true;
@@ -37,31 +187,16 @@
     }
   }
 
-  async function loadCues(id: number) {
-    hotCues = await db.getHotCues(id);
-    addingCue = false;
+  function formatTime(secs: number): string {
+    const m = Math.floor(secs / 60);
+    const s = Math.floor(secs % 60);
+    const ms = Math.floor((secs % 1) * 10);
+    return `${m}:${s.toString().padStart(2, "0")}.${ms}`;
   }
 
-  async function handleAddCue() {
-    if (!track || !newCueLabel.trim()) return;
-    await db.addHotCue({
-      track_id: track.id,
-      label: newCueLabel.trim(),
-      position_secs: parseFloat(newCueSecs) || 0,
-      color: newCueColor,
-    });
-    newCueLabel = ""; newCueSecs = ""; newCueColor = CUE_COLORS[0];
-    addingCue = false;
-    await loadCues(track.id);
-  }
-
-  async function handleDeleteCue(id: number) {
-    await db.deleteHotCue(id);
-    if (track) await loadCues(track.id);
-  }
-
-  function onSeek(ratio: number) {
-    playhead = Math.max(0, Math.min(1, ratio));
+  // ── Misc. ──────────────────────────────────────────────────────────────
+  function focusOnMount(node: HTMLElement) {
+   node.focus();
   }
 </script>
 
@@ -72,7 +207,7 @@
   {:else}
 
     <!-- Header -->
-    <div class="flex items-center justify-between px-4 py-2.5 border-b border-border-subtle">
+    <div class="flex items-center justify-between px-4 py-2 border-b border-border-subtle flex-shrink-0">
       <div>
         <span class="font-display text-md font-semibold text-text-1">{track.title}</span>
         <span class="block text-sm text-text-3 mt-0.5">
@@ -89,72 +224,181 @@
       <div class="flex items-center gap-2">
         {#if needsAnalysis || analysing}
           <button
-            class="px-3 py-1 bg-accent border-none rounded-md text-white text-sm cursor-pointer hover:opacity-85 transition-opacity disabled:opacity-50"
+            class="px-3 py-1 bg-accent border-none rounded-md text-white text-sm cursor-pointer hover:opacity-85 disabled:opacity-50 transition-opacity"
             on:click={handleAnalyse}
             disabled={analysing}
-          >
-            {analysing ? "Analysing…" : "Analyse"}
-          </button>
+          >{analysing ? "Analysing…" : "Analyse"}</button>
         {:else if track.bpm}
           <button
-            class="px-3 py-1 bg-transparent border border-border rounded-md text-text-3 text-sm cursor-pointer hover:border-accent hover:text-accent transition-colors"
+            class="px-2 py-1 bg-transparent border border-border rounded text-text-3 text-xs cursor-pointer hover:border-accent hover:text-accent transition-colors"
             on:click={handleAnalyse}
             disabled={analysing}
             title="Re-run analysis"
-          >↻ Re-analyse</button>
+          >↻</button>
         {/if}
-        <button
-          class="px-3 py-1 bg-transparent border border-border rounded-md text-text-2 text-sm cursor-pointer hover:border-accent hover:text-accent transition-colors duration-100"
-          on:click={() => (addingCue = !addingCue)}
-        >+ Hot cue</button>
       </div>
     </div>
 
-    <!-- Waveform -->
-    <div class="px-4 py-2">
-      <Waveform waveformData={waveform} duration={track.duration_secs ?? 0} {hotCues} {playhead} {onSeek} />
+    <!-- ── Transport bar ──────────────────────────────────────────────────── -->
+    <div class="flex items-center gap-2 px-4 py-1.5 border-b border-border-subtle flex-shrink-0">
+
+      <!-- Skip back 8 beats -->
+      <button
+        title="Back 8 beats"
+        class="bg-transparent border-none text-text-2 hover:text-text-1 cursor-pointer text-base px-1 disabled:opacity-30 transition-colors"
+        disabled={beats.length === 0}
+        on:click={() => skipBeats(-8)}
+      >⏮</button>
+
+      <!-- Skip back 1 beat -->
+      <button
+        title="Back 1 beat"
+        class="bg-transparent border-none text-text-2 hover:text-text-1 cursor-pointer text-sm px-1 disabled:opacity-30 transition-colors"
+        disabled={beats.length === 0}
+        on:click={() => skipBeats(-1)}
+      >◀</button>
+
+      <!-- Play / Pause -->
+      <button
+        title={playing ? "Pause" : "Play"}
+        class="w-8 h-8 flex items-center justify-center bg-accent border-none rounded-full text-white cursor-pointer hover:opacity-85 transition-opacity text-sm"
+        on:click={togglePlay}
+      >{playing ? "⏸" : "▶"}</button>
+
+      <!-- Skip forward 1 beat -->
+      <button
+        title="Forward 1 beat"
+        class="bg-transparent border-none text-text-2 hover:text-text-1 cursor-pointer text-sm px-1 disabled:opacity-30 transition-colors"
+        disabled={beats.length === 0}
+        on:click={() => skipBeats(1)}
+      >▶</button>
+
+      <!-- Skip forward 8 beats -->
+      <button
+        title="Forward 8 beats"
+        class="bg-transparent border-none text-text-2 hover:text-text-1 cursor-pointer text-base px-1 disabled:opacity-30 transition-colors"
+        disabled={beats.length === 0}
+        on:click={() => skipBeats(8)}
+      >⏭</button>
+
+      <!-- Time display -->
+      <span class="text-xs font-mono text-text-2 tabular-nums ml-1">
+        {formatTime(currentTime)} / {formatDuration(track.duration_secs)}
+      </span>
+
+      <div class="flex-1"></div>
+
+      <!-- Zoom controls -->
+      <span class="text-2xs text-text-3">Zoom</span>
+      <button
+        class="bg-transparent border border-border rounded px-1.5 py-0.5 text-xs text-text-2 cursor-pointer hover:border-accent hover:text-accent transition-colors"
+        on:click={() => setZoom(zoom / 1.5)}
+        disabled={zoom <= 1}
+        title="Zoom out"
+      >−</button>
+      <span class="text-xs text-text-2 tabular-nums w-8 text-center">{zoom.toFixed(1)}×</span>
+      <button
+        class="bg-transparent border border-border rounded px-1.5 py-0.5 text-xs text-text-2 cursor-pointer hover:border-accent hover:text-accent transition-colors"
+        on:click={() => setZoom(zoom * 1.5)}
+        title="Zoom in"
+      >+</button>
+      <button
+        class="bg-transparent border border-border rounded px-1.5 py-0.5 text-xs text-text-2 cursor-pointer hover:border-accent hover:text-accent transition-colors ml-1"
+        on:click={() => { zoom = 1; scrollRatio = 0; }}
+        title="Reset zoom"
+      >fit</button>
+
+      <!-- Add hot cue at playhead -->
+      <button
+        class="ml-2 px-3 py-1 bg-transparent border border-border rounded-md text-text-2 text-xs cursor-pointer hover:border-accent hover:text-accent transition-colors"
+        on:click={() => (addingCue = !addingCue)}
+      >+ Cue</button>
     </div>
 
-    <!-- Add cue form -->
+    <!-- ── Waveform ────────────────────────────────────────────────────────── -->
+    <div
+      class="px-4 py-2 flex-shrink-0"
+      on:wheel={onWheelZoom}
+    >
+      <Waveform
+        waveformData={waveform}
+        {beats}
+        duration={track.duration_secs ?? 0}
+        {hotCues}
+        playhead={playheadRatio}
+        {zoom}
+        {scrollRatio}
+        onSeek={seekTo}
+      />
+    </div>
+
+    <!-- Scroll bar (only when zoomed) -->
+    {#if zoom > 1}
+      <div class="px-4 pb-1 flex-shrink-0">
+        <input
+          type="range"
+          min="0"
+          max="1"
+          step="0.001"
+          bind:value={scrollRatio}
+          class="w-full h-1 accent-accent cursor-pointer"
+          on:input={(e) => {
+            const windowSize = 1 / zoom;
+            scrollRatio = Math.max(0, Math.min(1 - windowSize, parseFloat((e.target as HTMLInputElement).value)));
+          }}
+        />
+      </div>
+    {/if}
+
+    <!-- ── Add cue form ────────────────────────────────────────────────────── -->
     {#if addingCue}
-      <form class="flex items-center gap-1.5 px-4 py-1.5 border-t border-border-subtle bg-bg-2" on:submit|preventDefault={handleAddCue}>
-        <input class="flex-1 px-2 py-1 bg-bg-1 border border-border rounded text-text-1 text-sm outline-none focus:border-accent" bind:value={newCueLabel} placeholder="Label" required />
-        <input class="w-16 px-2 py-1 bg-bg-1 border border-border rounded text-text-1 text-sm outline-none focus:border-accent" bind:value={newCueSecs} placeholder="Sec" type="number" step="0.1" />
+      <form
+        class="flex items-center gap-2 px-4 py-1.5 border-t border-border-subtle bg-bg-2 flex-shrink-0"
+        on:submit|preventDefault={handleAddCueAtPlayhead}
+      >
+        <span class="text-2xs text-text-3">At {formatTime(currentTime)}</span>
+        <input
+          class="flex-1 px-2 py-1 bg-bg-1 border border-accent rounded text-text-1 text-xs outline-none"
+          bind:value={newCueLabel}
+          placeholder="Cue label"
+          use:focusOnMount
+        />
         <div class="flex gap-1">
           {#each CUE_COLORS as c}
             <button
               title="Cue color"
               type="button"
-              class="w-3.5 h-3.5 rounded-full border-2 cursor-pointer p-0 transition-all {newCueColor === c ? 'border-text-1 scale-110' : 'border-transparent'}"
+              class="w-3.5 h-3.5 rounded-full border-2 cursor-pointer p-0 {newCueColor === c ? 'border-text-1 scale-110' : 'border-transparent'}"
               style="background:{c}"
               on:click={() => (newCueColor = c)}
             ></button>
           {/each}
         </div>
-        <button type="submit" class="px-2.5 py-1 bg-accent text-white border-none rounded text-sm cursor-pointer">Add</button>
-        <button type="button" class="px-2.5 py-1 bg-transparent text-text-3 border border-border rounded text-sm cursor-pointer" on:click={() => (addingCue = false)}>Cancel</button>
+        <button type="submit" class="px-2 py-1 bg-accent text-white border-none rounded text-xs cursor-pointer">Add</button>
+        <button type="button" class="px-2 py-1 bg-transparent text-text-3 border border-border rounded text-xs cursor-pointer" on:click={() => (addingCue = false)}>Cancel</button>
       </form>
     {/if}
 
-    <!-- Hot cues strip -->
-    <div class="flex items-center gap-2 px-4 py-1.5 border-t border-border-subtle overflow-x-auto">
+    <!-- ── Hot cues strip ─────────────────────────────────────────────────── -->
+    <div class="flex items-center gap-2 px-4 py-1.5 border-t border-border-subtle overflow-x-auto flex-shrink-0">
       <span class="text-2xs font-semibold tracking-widest uppercase text-text-3 whitespace-nowrap">Cues</span>
       {#if hotCues.length === 0}
-        <span class="text-sm text-text-3">No hot cues yet</span>
+        <span class="text-xs text-text-3">No hot cues — add one above</span>
       {:else}
         {#each hotCues as cue (cue.id)}
           <div
-            class="flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-sm font-medium cursor-pointer whitespace-nowrap transition-opacity"
+            class="flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-medium cursor-pointer whitespace-nowrap transition-opacity"
             style="background:{cue.color}22; border-color:{cue.color}66; color:{cue.color}"
             role="button"
             tabindex="0"
-            on:click={() => { if (track?.duration_secs) onSeek(cue.position_secs / track.duration_secs); }}
-            on:keydown={(e) => e.key === 'Enter' && track?.duration_secs && onSeek(cue.position_secs / track.duration_secs)}
+            on:click={() => jumpToCue(cue)}
+            on:keydown={(e) => e.key === 'Enter' && jumpToCue(cue)}
           >
+            <span>▶</span>
             <span>{cue.label}</span>
-            <span class="text-2xs opacity-80 font-mono">{formatDuration(cue.position_secs)}</span>
+            <span class="font-mono text-2xs opacity-70">{formatTime(cue.position_secs)}</span>
             <button
-              class="bg-transparent border-none cursor-pointer text-sm opacity-50 hover:opacity-100 p-0 leading-none"
+              class="bg-transparent border-none cursor-pointer text-xs opacity-50 hover:opacity-100 p-0 leading-none"
               style="color:{cue.color}"
               on:click|stopPropagation={() => handleDeleteCue(cue.id)}
             >×</button>
@@ -163,22 +407,21 @@
       {/if}
     </div>
 
-    <!-- Related tracks -->
+    <!-- ── Related tracks ─────────────────────────────────────────────────── -->
     {#if related.length > 0}
-      <div class="flex items-center gap-2 px-4 py-1.5 border-t border-border-subtle overflow-x-auto">
+      <div class="flex items-center gap-2 px-4 py-1.5 border-t border-border-subtle overflow-x-auto flex-shrink-0">
         <span class="text-2xs font-semibold tracking-widest uppercase text-text-3 whitespace-nowrap">Pairs well with</span>
-        <div class="flex gap-1.5">
-          {#each related as r}
-            <div class="flex flex-col px-2.5 py-1.5 bg-bg-2 border border-border rounded-md min-w-[100px] cursor-pointer hover:border-accent transition-colors duration-100">
-              <span class="text-xs font-medium text-text-1 whitespace-nowrap overflow-hidden text-ellipsis max-w-[120px]">{r.title}</span>
-              <span class="text-2xs text-text-3 mt-0.5">
-                {#if r.key_note}<span class="text-accent">{r.key_note}</span>{/if}
-                {#if r.bpm}&nbsp;· {r.bpm.toFixed(0)}{/if}
-              </span>
-            </div>
-          {/each}
-        </div>
+        {#each related as r}
+          <div class="flex flex-col px-2.5 py-1.5 bg-bg-2 border border-border rounded-md min-w-[100px] cursor-pointer hover:border-accent transition-colors">
+            <span class="text-xs font-medium text-text-1 whitespace-nowrap overflow-hidden text-ellipsis max-w-[130px]">{r.title}</span>
+            <span class="text-2xs text-text-3 mt-0.5">
+              {#if r.key_note}<span class="text-accent">{r.key_note}</span>{/if}
+              {#if r.bpm}&nbsp;· {r.bpm.toFixed(0)}{/if}
+            </span>
+          </div>
+        {/each}
       </div>
     {/if}
+
   {/if}
 </div>

@@ -154,7 +154,7 @@ async fn setup_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             bpm            REAL,
             key_note       TEXT,
             duration_secs  REAL,
-            favorite INTEGER NOT NULL DEFAULT 0,
+            favorite       INTEGER NOT NULL DEFAULT 0,
             waveform_data  TEXT,
             beats_data     TEXT,
             added_at       TEXT NOT NULL DEFAULT (datetime('now'))
@@ -874,6 +874,8 @@ async fn sidecar_ping(sidecar: State<'_, SidecarState>) -> Result<bool, String> 
 
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init()) 
+        .plugin(tauri_plugin_fs::init())
         .setup(|app| {
             let app_dir = app
                 .path()
@@ -935,7 +937,6 @@ pub fn run() {
 
             Ok(())
         })
-        .plugin(tauri_plugin_dialog::init()) 
         .invoke_handler(tauri::generate_handler![
             get_setting, set_setting, 
             get_libraries, create_library, rename_library, delete_library,
