@@ -4,8 +4,9 @@
   import type { Library, Playlist, Track, TagDimension } from "$lib/types";
   import { db } from "$lib/db";
   import PlaylistTrackList from "$lib/components/PlaylistTrackList.svelte";
-  import TrackList from "$lib/components/TrackList.svelte";
+  import DownloadPage from "$lib/components/DownloadPage.svelte";
   import StudyPanel from "$lib/components/StudyPanel.svelte";
+  import TrackList from "$lib/components/TrackList.svelte";
   import Sidebar from "$lib/components/Sidebar.svelte";
 
   type Tab = "library" | "download";
@@ -288,12 +289,23 @@
 
   {:else}
 
-    <div class="flex-1 flex items-center justify-center">
-      <div class="text-center">
-        <span class="text-5xl text-text-3">⬇</span>
-        <p class="font-display text-2xl text-text-2 mt-3 mb-1.5">Download</p>
-        <p class="text-base text-text-3 leading-relaxed">Search YouTube and download MP3s directly into your library.<br>Coming soon.</p>
-      </div>
-    </div>
+    <DownloadPage
+      {libraries}
+      onTrackDownloaded={async (track, libraryId) => {
+        // Refresh the library that received the track
+        await loadLibraries();
+        if (activeLibraryId === libraryId) await loadLibraryTracks();
+        // Auto-analyse
+        analysingIds = new Set(analysingIds.add(track.id));
+        try {
+          await db.analyseTrack(track.id);
+          if (activeLibraryId === libraryId) await handleRefreshLibrary();
+        } finally {
+          analysingIds.delete(track.id);
+          analysingIds = new Set(analysingIds);
+        }
+      }}
+    />
+    
   {/if}
 </div>

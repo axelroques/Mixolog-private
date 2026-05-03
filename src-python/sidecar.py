@@ -1,44 +1,74 @@
 #!/usr/bin/env python3
 """
-Mixolog audio analysis sidecar.
+Mixolog audio sidecar.
 Communicates with Tauri via stdin/stdout using newline-delimited JSON.
-Each request: {"id": str, "cmd": str, "args": {...}}
-Each response: {"id": str, "ok": bool, "data": any} or {"id": str, "ok": false, "error": str}
+
+Request:  {"id": str, "cmd": str, "args": {...}}
+Response: {"id": str, "ok": bool, "data": any}
+Progress: {"id": str, "progress": true, "pct": float, "status": str}
+Error:    {"id": str, "ok": false, "error": str}
 """
 
-import sys
-import json
 import traceback
+import json
+import sys
+
+# Redirect stdout to stderr immediately so any library noise
+# (essentia, yt-dlp warnings) doesn't corrupt our JSON protocol.
+# We'll write JSON ourselves via _stdout.
+_stdout = sys.stdout
+sys.stdout = sys.stderr
 
 
-def send(response: dict):
-    sys.stdout.write(json.dumps(response) + "\n")
-    sys.stdout.flush()
-
-
-def handle(request: dict) -> dict:
-    cmd = request.get("cmd")
-    args = request.get("args", {})
+def send(obj: dict):
+    _stdout.write(json.dumps(obj) + "\n")
+    _stdout.flush()
+ 
+ 
+def handle(req_id: str, cmd: str, args: dict):
 
     if cmd == "ping":
         return {"pong": True}
 
     if cmd == "analyse":
         from analyser import analyse_file
-        return analyse_file(args["path"], args.get("waveform_samples", 1000))
-
+        result = analyse_file(args["path"], args.get("waveform_samples", 10000))
+        send({"id": req_id, "ok": True, "data": result})
+        return
+ 
     if cmd == "analyse_batch":
         from analyser import analyse_file
         results = []
         for path in args["paths"]:
             try:
-                result = analyse_file(path, args.get("waveform_samples", 1000))
-                results.append({"path": path, "ok": True, "data": result})
+                data = analyse_file(path, args.get("waveform_samples", 10000))
+                results.append({"path": path, "ok": True, "data": data})
             except Exception as e:
                 results.append({"path": path, "ok": False, "error": str(e)})
-        return {"results": results}
+        send({"id": req_id, "ok": True, "data": {"results": results}})
+        return
 
-    raise ValueError(f"Unknown command: {cmd}")
+    if cmd == "search":
+        from downloader import search_youtube
+        results = search_youtube(args["query"], args.get("max_results", 10))
+        send({"id": req_id, "ok": True, "data": {"results": results}})
+        return
+ 
+    if cmd == "download":
+        from downloader import download_track
+ 
+        def on_progress(pct: float, status: str):
+            send({"id": req_id, "progress": True, "pct": pct, "status": status})
+ 
+        result = download_track(
+            video_id=args["video_id"],
+            output_dir=args["output_dir"],
+            progress_callback=on_progress,
+        )
+        send({"id": req_id, "ok": True, "data": result})
+        return
+ 
+    send({"id": req_id, "ok": False, "error": f"Unknown command: {cmd}"})
 
 
 def main():
@@ -48,12 +78,16 @@ def main():
             continue
         req_id = "unknown"
         try:
-            request = json.loads(line)
-            req_id = request.get("id", "unknown")
-            data = handle(request)
-            send({"id": req_id, "ok": True, "data": data})
+            req    = json.loads(line)
+            req_id = req.get("id", "unknown")
+            handle(req_id, req.get("cmd", ""), req.get("args", {}))
         except Exception as e:
-            send({"id": req_id, "ok": False, "error": str(e), "trace": traceback.format_exc()})
+            send({
+                "id":    req_id,
+                "ok":    False,
+                "error": str(e),
+                "trace": traceback.format_exc(),
+            })
 
 
 if __name__ == "__main__":

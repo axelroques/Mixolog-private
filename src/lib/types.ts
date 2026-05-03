@@ -66,6 +66,16 @@ export interface HotCue {
   color: string;
 }
 
+export interface YoutubeResult {
+  id: string;
+  title: string;
+  channel: string;
+  duration_secs: number;
+  view_count: number;
+  thumbnail_url: string;
+  url: string;
+}
+
 // Camelot wheel — key compatibility for harmonic mixing
 export const CAMELOT: Record<string, { adjacent: string[]; label: string }> = {
   Am:  { label: "8A",  adjacent: ["Em", "Dm", "C"]    },

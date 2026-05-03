@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use sqlx::{sqlite::SqlitePool, Row};
 use std::sync::Arc;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager, State, Emitter};
 use tauri_plugin_dialog::DialogExt;
 use tokio::sync::Mutex;
 
@@ -97,6 +97,17 @@ pub struct CreateHotCue {
     pub label: String,
     pub position_secs: f64,
     pub color: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct YoutubeResult {
+    pub id: String,
+    pub title: String,
+    pub channel: String,
+    pub duration_secs: f64,
+    pub view_count: i64,
+    pub thumbnail_url: String,
+    pub url: String,
 }
 
 // ── DB Setup ──────────────────────────────────────────────────────────────────
@@ -870,6 +881,106 @@ async fn sidecar_ping(sidecar: State<'_, SidecarState>) -> Result<bool, String> 
     Ok(true)
 }
 
+
+// ── Download ─────────────────────────────────────────────────────────────────
+#[tauri::command]
+async fn search_youtube(
+    sidecar: State<'_, SidecarState>,
+    query: String,
+) -> Result<Vec<YoutubeResult>, String> {
+    let result = {
+        let mut sc = sidecar.0.lock().await;
+        let sc = sc.as_mut().ok_or("Sidecar not running")?;
+        sc.call("search", serde_json::json!({ "query": query, "max_results": 10 }))?
+    };
+    let results: Vec<YoutubeResult> =
+        serde_json::from_value(result["results"].clone()).map_err(|e| e.to_string())?;
+    Ok(results)
+}
+
+#[tauri::command]
+async fn download_track_yt(
+    app: AppHandle,
+    state: State<'_, DbState>,
+    sidecar: State<'_, SidecarState>,
+    video_id: String,
+    library_id: i64,
+    output_dir: String,
+) -> Result<Track, String> {
+    let event_id = video_id.clone();
+
+    let result = {
+        let mut sc = sidecar.0.lock().await;
+        let sc = sc.as_mut().ok_or("Sidecar not running")?;
+        sc.call_streaming(
+            "download",
+            serde_json::json!({ "video_id": video_id, "output_dir": output_dir }),
+            |pct, status| {
+                let _ = app.emit(
+                    "download-progress",
+                    serde_json::json!({
+                        "video_id": event_id,
+                        "pct": pct,
+                        "status": status,
+                    }),
+                );
+            },
+        )?
+    };
+
+    let file_path: String = result["file_path"].as_str().unwrap_or("").to_string();
+    let title:     String = result["title"].as_str().unwrap_or("Unknown").to_string();
+    let artist:    String = result["artist"].as_str().unwrap_or("").to_string();
+    let duration:  f64    = result["duration_secs"].as_f64().unwrap_or(0.0);
+
+    // Insert into DB
+    let pool = state.0.lock().await;
+    let id = sqlx::query(
+        "INSERT INTO tracks (library_id, title, artist, file_path, duration_secs, favorite)
+         VALUES (?, ?, ?, ?, ?, 0)",
+    )
+    .bind(library_id)
+    .bind(&title)
+    .bind(&artist)
+    .bind(&file_path)
+    .bind(duration)
+    .execute(&*pool)
+    .await
+    .map_err(|e| e.to_string())?
+    .last_insert_rowid();
+
+    Ok(Track {
+        id,
+        library_id,
+        title,
+        artist,
+        album: None,
+        file_path,
+        bpm: None,
+        key_note: None,
+        duration_secs: Some(duration),
+        favorite: false,
+        waveform_data: None,
+        beats_data: None,
+        added_at: "now".to_string(),
+        tags: vec![],
+    })
+}
+
+#[tauri::command]
+async fn get_download_dir(app: AppHandle) -> Result<String, String> {
+    let dir = app
+        .path()
+        .audio_dir()
+        .or_else(|_| app.path().download_dir())
+        .or_else(|_| app.path().home_dir())
+        .map_err(|e| e.to_string())?
+        .join("Mixolog");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.to_string_lossy().to_string())
+}
+
+
 // ── App entry ─────────────────────────────────────────────────────────────────
 
 pub fn run() {
@@ -952,6 +1063,7 @@ pub fn run() {
             get_track_tags, toggle_track_tag,
             get_hot_cues, add_hot_cue, delete_hot_cue,
             analyse_track, analyse_batch, sidecar_ping,
+            search_youtube, download_track_yt, get_download_dir,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

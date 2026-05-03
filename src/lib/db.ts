@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { Library, Track, TagDimension, Tag, AnalysisResult, AnalysisBatchItem, HotCue } from "./types";
+import type { Library, Track, TagDimension, Tag, AnalysisResult, AnalysisBatchItem, HotCue, YoutubeResult } from "./types";
 
 export const db = {
 
@@ -65,4 +65,18 @@ export const db = {
     color: string;
   }) => invoke<HotCue>("add_hot_cue", { payload }),
   deleteHotCue: (id: number) => invoke<void>("delete_hot_cue", { id }),
+
+  // Download
+  searchYoutube: (query: string) => invoke<YoutubeResult[]>("search_youtube", { query }),
+  downloadTrackYt: (payload: {
+videoId: string;
+    libraryId: number;
+    outputDir: string;
+  }) => invoke<Track>("download_track_yt", {
+    videoId: payload.videoId,
+    libraryId: payload.libraryId,
+    outputDir: payload.outputDir,
+  }),
+  getDownloadDir: () => invoke<string>("get_download_dir"),
+ 
 };
