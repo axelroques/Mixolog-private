@@ -776,7 +776,7 @@ async fn analyse_track(
     let result = {
         let mut sc = sidecar.0.lock().await;
         let sc = sc.as_mut().ok_or("Sidecar not running")?;
-        sc.call("analyse", serde_json::json!({ "path": file_path, "waveform_samples": 1000 }))?
+        sc.call("analyse", serde_json::json!({ "path": file_path, "waveform_samples": 10000 }))?
     };
  
     let analysis: AnalysisResult =

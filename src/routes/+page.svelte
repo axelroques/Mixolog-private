@@ -18,6 +18,7 @@
   let libraryTracks: Track[] = [];
   let playlistTracks: Track[] = [];
   let activeTrack: Track | null = null;
+  let analysingIds = new Set<number>();
   let dimensions: TagDimension[] = [];
   let splitPos = 0.6;
   let draggingSplit = false;
@@ -86,6 +87,9 @@
   async function handleRefreshLibrary() {
     await loadLibraries();
     await loadLibraryTracks();
+    if (activeTrack) {
+      activeTrack = libraryTracks.find(t => t.id === activeTrack!.id) ?? activeTrack;
+    }
   }
 
   async function handleCreatePlaylist(name: string) {
@@ -141,6 +145,18 @@
 
   function onMouseUp() {
     draggingSplit = false;
+  }
+
+  // Track analysis
+  async function handleTrackAnalysis(trackId: number) {
+    analysingIds = new Set(analysingIds.add(trackId));
+    try {
+      await db.analyseTrack(trackId);
+      await handleRefreshLibrary();
+    } finally {
+      analysingIds.delete(trackId);
+      analysingIds = new Set(analysingIds);
+    }
   }
 </script>
 
@@ -218,6 +234,7 @@
               onSelect={(t) => (activeTrack = t)}
               onRefresh={handleRefreshLibrary}
               onAddToPlaylist={handleAddToPlaylist}
+              onAnalyse={handleTrackAnalysis}
             />
           </div>
 
@@ -263,6 +280,7 @@
           track={activeTrack} 
           allTracks={libraryTracks} 
           onTrackUpdated={handleRefreshLibrary}
+          isAnalysing={activeTrack ? analysingIds.has(activeTrack.id) : false}
         />
 
       </div>

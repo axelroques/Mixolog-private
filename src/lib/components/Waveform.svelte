@@ -31,11 +31,8 @@
     dirty = false;
 
     const ctx = canvas.getContext("2d")!;
-    const W = canvas.clientWidth;
-    const H = canvas.clientHeight;
-    canvas.width  = W * devicePixelRatio;
-    canvas.height = H * devicePixelRatio;
-    ctx.scale(devicePixelRatio, devicePixelRatio);
+    const W = canvas.width  / devicePixelRatio;
+    const H = canvas.height / devicePixelRatio;
 
     ctx.fillStyle = C_BG;
     ctx.fillRect(0, 0, W, H);
@@ -73,19 +70,30 @@
       });
     }
 
-    // Waveform
+    // Waveform — resample to visible pixel density
     const n = waveformData.length;
-    const barW = W / (n * windowSize);
-    for (let i = 0; i < n; i++) {
-      const r = i / n;
-      if (r < visStart - 1/n || r > visEnd + 1/n) continue;
-      const x = toX(r);
-      if (x < -barW || x > W + barW) continue;
-      const amp = waveformData[i];
-      const bh  = Math.max(1, amp * (H - 20));
-      const by  = (H - bh) / 2;
+    const startSample = Math.floor(n * visStart);
+    const endSample   = Math.min(n - 1, Math.ceil(n * visEnd));
+    const visibleSamples = endSample - startSample;
+
+    // How many source samples map to one screen pixel
+    const samplesPerPixel = Math.max(1, visibleSamples / W);
+    // Width of one bar in pixels
+    const barPx = Math.max(1, W / visibleSamples * samplesPerPixel);
+
+    for (let i = startSample; i < endSample; i += samplesPerPixel) {
+      // Peak over the step range to avoid aliasing
+      const iEnd = Math.min(endSample, i + samplesPerPixel);
+      let peak = 0;
+      for (let j = Math.floor(i); j < Math.ceil(iEnd); j++) {
+        if (waveformData[j] > peak) peak = waveformData[j];
+      }
+      const r  = i / n;
+      const x  = toX(r);
+      const bh = Math.max(1, peak * (H - 20));
+      const by = (H - bh) / 2;
       ctx.fillStyle = r < playhead ? C_WAVE_LIT : C_WAVE_DIM;
-      ctx.fillRect(x, by, Math.max(1, barW - 0.5), bh);
+      ctx.fillRect(x, by, barPx, bh);
     }
 
     // Hot cues
@@ -131,8 +139,20 @@
     onSeek(Math.max(0, Math.min(1, scrollRatio + clickX * windowSize)));
   }
 
-  onMount(() => { raf = requestAnimationFrame(draw); });
-  onDestroy(() => { cancelAnimationFrame(raf); });
+  onMount(() => {
+    const ro = new ResizeObserver(() => {
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      canvas.width  = rect.width  * devicePixelRatio;
+      canvas.height = rect.height * devicePixelRatio;
+      const ctx = canvas.getContext("2d")!;
+      ctx.scale(devicePixelRatio, devicePixelRatio);
+      dirty = true;
+    });
+    ro.observe(canvas);
+    raf = requestAnimationFrame(draw);
+    return () => { ro.disconnect(); cancelAnimationFrame(raf); };
+  });
 </script>
 
 <canvas

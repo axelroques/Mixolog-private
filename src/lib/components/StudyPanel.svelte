@@ -1,6 +1,6 @@
 <script lang="ts">
   import { convertFileSrc } from "@tauri-apps/api/core";
-  import { onDestroy } from "svelte";
+  import { onMount, onDestroy } from "svelte";
   import type { Track, HotCue } from "$lib/types";
   import { formatDuration, relatedTracks, CAMELOT, CUE_COLORS } from "$lib/types";
   import { db } from "$lib/db";
@@ -9,16 +9,15 @@
   export let track: Track | null = null;
   export let allTracks: Track[] = [];
   export let onTrackUpdated: () => void = () => {};
+  export let isAnalysing: boolean = false;
 
-    // ── Analysis state ────────────────────────────────────────────────────────
-  let analysing = false;
+  // ── Analysis state ────────────────────────────────────────────────────────
   let analysisError: string | null = null;
 
   // ── Audio engine ──────────────────────────────────────────────────────────
   let audio: HTMLAudioElement | null = null;
   let playing = false;
   let currentTime = 0;  // seconds
-  let rafId: number;
 
   // ── Waveform / view state ─────────────────────────────────────────────────
   let zoom = 1;
@@ -35,7 +34,6 @@
   $: beats    = track?.beats_data    ? JSON.parse(track.beats_data)    : [];
   $: related  = track ? relatedTracks(track, allTracks) : [];
   $: camelot  = track?.key_note ? CAMELOT[track.key_note]?.label : null;
-  $: needsAnalysis = track && !track.bpm && !track.waveform_data;
   $: playheadRatio = (track?.duration_secs && track.duration_secs > 0)
     ? currentTime / track.duration_secs : 0;
 
@@ -56,14 +54,15 @@
 
   // ── Audio ─────────────────────────────────────────────────────────────────
   function loadAudio(path: string) {
-    if (audio) { audio.pause(); audio.src = ""; }
-    audio = new Audio();
-    audio.src = convertFileSrc(path);
+    if (audio) { audio.pause(); audio.src = ""; audio = null; }
+    const src = convertFileSrc(path);
+    console.log("[audio] loading:", src);
+    audio = new Audio(src);
     audio.preload = "auto";
-    audio.addEventListener("timeupdate", () => { currentTime = audio!.currentTime; });
     audio.addEventListener("ended", () => { playing = false; });
-    audio.addEventListener("error", (e) => {
-      console.error("Audio error:", audio?.error?.message, e);
+    audio.addEventListener("error", () => {
+      if (!audio) return; // ignore errors from cleanup
+      console.error("[audio] error code:", audio.error?.code, "src:", audio.src);
     });
     currentTime = 0;
     playing = false;
@@ -122,7 +121,22 @@
     currentTime = 0;
   }
 
-  onDestroy(stopAudio);
+  // Efficient audio visualization
+  let rafId: number;
+  function startPolling() {
+    cancelAnimationFrame(rafId);
+    function tick() {
+      if (audio) currentTime = audio.currentTime;
+      rafId = requestAnimationFrame(tick);
+    }
+    rafId = requestAnimationFrame(tick);
+  }
+
+  onMount(() => startPolling());
+  onDestroy(() => {
+    cancelAnimationFrame(rafId);
+    stopAudio();
+  });
 
   // ── Zoom ──────────────────────────────────────────────────────────────────
   function setZoom(z: number) {
@@ -175,15 +189,12 @@
   // ── Analysis ──────────────────────────────────────────────────────────────
   async function handleAnalyse() {
     if (!track) return;
-    analysing = true;
     analysisError = null;
     try {
       await db.analyseTrack(track.id);
       onTrackUpdated();
     } catch (e) {
       analysisError = String(e);
-    } finally {
-      analysing = false;
     }
   }
 
@@ -222,19 +233,25 @@
         {/if}
       </div>
       <div class="flex items-center gap-2">
-        {#if needsAnalysis || analysing}
-          <button
-            class="px-3 py-1 bg-accent border-none rounded-md text-white text-sm cursor-pointer hover:opacity-85 disabled:opacity-50 transition-opacity"
-            on:click={handleAnalyse}
-            disabled={analysing}
-          >{analysing ? "Analysing…" : "Analyse"}</button>
+        {#if isAnalysing}
+          <div class="flex items-center gap-2 text-text-3 text-xs">
+            <svg class="animate-spin w-3.5 h-3.5 text-accent" fill="none" viewBox="0 0 24 24">
+              <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/>
+              <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8z"/>
+            </svg>
+            Analysing…
+          </div>
         {:else if track.bpm}
           <button
             class="px-2 py-1 bg-transparent border border-border rounded text-text-3 text-xs cursor-pointer hover:border-accent hover:text-accent transition-colors"
             on:click={handleAnalyse}
-            disabled={analysing}
             title="Re-run analysis"
-          >↻</button>
+          >↻ Re-analyse</button>
+        {:else}
+          <button
+            class="px-3 py-1 bg-accent border-none rounded-md text-white text-sm cursor-pointer hover:opacity-85 transition-opacity"
+            on:click={handleAnalyse}
+          >Analyse</button>
         {/if}
       </div>
     </div>

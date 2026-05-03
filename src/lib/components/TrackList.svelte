@@ -13,6 +13,7 @@
   export let onRefresh: () => void;
   export let onAddToPlaylist: ((t: Track) => void) | null = null;
   export let onRemoveFromPlaylist: ((t: Track) => void) | null = null;
+  export let onAnalyse: (trackId: number) => Promise<void> = async () => {};
 
   onMount(loadLayout);
   
@@ -169,7 +170,9 @@
     const paths = await db.pickAudioFiles();
     for (const path of paths) {
       const name = path.split("/").pop()?.replace(/\.[^.]+$/, "") ?? path;
-      await db.addTrackToLibrary({ library_id: libraryId, title: name, artist: "", album: "", file_path: path, favorite: false });
+      const track = await db.addTrackToLibrary({ library_id: libraryId, title: name, artist: "", album: "", file_path: path, favorite: false });
+      // Fire analysis in background
+      onAnalyse(track.id);
     }
     if (paths.length > 0) onRefresh();
   }
