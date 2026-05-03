@@ -40,7 +40,8 @@ pub struct Track {
     pub favorite: bool,
     pub added_at: String,
     pub tags: Vec<i64>,
-    pub waveform_data: Option<String>, // JSON array of amplitude values
+    pub waveform_data: Option<String>,
+    pub beats_data: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -155,6 +156,7 @@ async fn setup_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             duration_secs  REAL,
             favorite INTEGER NOT NULL DEFAULT 0,
             waveform_data  TEXT,
+            beats_data     TEXT,
             added_at       TEXT NOT NULL DEFAULT (datetime('now'))
         )",
     )
@@ -403,6 +405,7 @@ async fn get_tracks_from_library(state: State<'_, DbState>, library_id: i64) -> 
             duration_secs: r.get("duration_secs"),
             favorite: r.get::<i64, _>("favorite") != 0,
             waveform_data: r.get("waveform_data"),
+            beats_data: r.get("beats_data"),
             added_at: r.get("added_at"),
             tags,
         });
@@ -448,6 +451,7 @@ async fn get_tracks_from_playlist(
             duration_secs: r.get("duration_secs"),
             favorite: r.get::<i64, _>("favorite") != 0,
             waveform_data: r.get("waveform_data"),
+            beats_data: r.get("beats_data"),
             added_at: r.get("added_at"),
             tags,
         });
@@ -566,6 +570,7 @@ async fn add_track_to_library(state: State<'_, DbState>, payload: AddTrack) -> R
         duration_secs: payload.duration_secs,
         favorite: payload.favorite,
         waveform_data: None,
+        beats_data: None,
         added_at: "now".to_string(),
         tags: vec![],
     })
@@ -876,17 +881,57 @@ pub fn run() {
                 .expect("could not resolve app data dir");
             std::fs::create_dir_all(&app_dir).expect("could not create app data dir");
 
+            let resource_dir = app
+                .path()
+                .resource_dir()
+                .expect("could not resolve resource dir");
+
             let db_path = app_dir.join("mixolog.db");
-            // println!("DB path: {}", db_path.display());
             let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
 
+            let app_handle = app.handle().clone();
             tauri::async_runtime::block_on(async move {
                 let pool = SqlitePool::connect(&db_url)
                     .await
                     .expect("could not connect to DB");
                 setup_db(&pool).await.expect("could not set up DB schema");
-                app.manage(DbState(Arc::new(Mutex::new(pool))));
+                app_handle.manage(DbState(Arc::new(Mutex::new(pool))));
             });
+
+            // Resolve paths. In development: use the venv python, in production: use bundled binary next to the app
+            let (python_bin, sidecar_path) = if cfg!(debug_assertions) {
+                let project_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .unwrap()
+                    .to_path_buf();
+                let python = project_root
+                    .join("src-python")
+                    .join(".venv")
+                    .join(if cfg!(target_os = "windows") { "Scripts/python.exe" } else { "bin/python3" });
+                let sidecar = project_root
+                    .join("src-python")
+                    .join("sidecar.py");
+                (python.to_string_lossy().to_string(), sidecar.to_string_lossy().to_string())
+            } else {
+                let sidecar = resource_dir
+                    .join("sidecar")
+                    .to_string_lossy()
+                    .to_string();
+                (sidecar.clone(), sidecar)
+            };
+            
+            let sidecar = match PythonSidecar::spawn(&python_bin, &sidecar_path) {
+                Ok(s) => {
+                    println!("[sidecar] Python sidecar started");
+                    Some(s)
+                }
+                Err(e) => {
+                    eprintln!("[sidecar] Failed to start: {e}");
+                    None
+                }
+            };
+
+            app.manage(SidecarState(Arc::new(Mutex::new(sidecar))));
 
             Ok(())
         })

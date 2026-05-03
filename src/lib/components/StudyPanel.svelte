@@ -6,6 +6,7 @@
 
   export let track: Track | null = null;
   export let allTracks: Track[] = [];
+  export let onTrackUpdated: () => void = () => {};
 
   let hotCues: HotCue[] = [];
   let playhead = 0;
@@ -13,11 +14,28 @@
   let newCueLabel = "";
   let newCueSecs = "";
   let newCueColor = CUE_COLORS[0];
+  let analysing = false;
+  let analysisError: string | null = null;
 
   $: if (track) loadCues(track.id);
   $: waveform = track?.waveform_data ? JSON.parse(track.waveform_data) : [];
   $: related = track ? relatedTracks(track, allTracks) : [];
   $: camelot = track?.key_note ? CAMELOT[track.key_note]?.label : null;
+  $: needsAnalysis = track && !track.bpm && !track.key_note;
+
+  async function handleAnalyse() {
+    if (!track) return;
+    analysing = true;
+    analysisError = null;
+    try {
+      await db.analyseTrack(track.id);
+      onTrackUpdated();
+    } catch (e) {
+      analysisError = String(e);
+    } finally {
+      analysing = false;
+    }
+  }
 
   async function loadCues(id: number) {
     hotCues = await db.getHotCues(id);
@@ -64,11 +82,32 @@
           {#if track.bpm}&nbsp;·&nbsp;<span class="text-accent">{track.bpm.toFixed(1)} BPM</span>{/if}
           &nbsp;·&nbsp;{formatDuration(track.duration_secs)}
         </span>
+        {#if analysisError}
+          <span class="text-2xs text-red mt-0.5 block">{analysisError}</span>
+        {/if}
       </div>
-      <button
-        class="px-3 py-1 bg-transparent border border-border rounded-md text-text-2 text-sm cursor-pointer hover:border-accent hover:text-accent transition-colors duration-100"
-        on:click={() => (addingCue = !addingCue)}
-      >+ Hot cue</button>
+      <div class="flex items-center gap-2">
+        {#if needsAnalysis || analysing}
+          <button
+            class="px-3 py-1 bg-accent border-none rounded-md text-white text-sm cursor-pointer hover:opacity-85 transition-opacity disabled:opacity-50"
+            on:click={handleAnalyse}
+            disabled={analysing}
+          >
+            {analysing ? "Analysing…" : "Analyse"}
+          </button>
+        {:else if track.bpm}
+          <button
+            class="px-3 py-1 bg-transparent border border-border rounded-md text-text-3 text-sm cursor-pointer hover:border-accent hover:text-accent transition-colors"
+            on:click={handleAnalyse}
+            disabled={analysing}
+            title="Re-run analysis"
+          >↻ Re-analyse</button>
+        {/if}
+        <button
+          class="px-3 py-1 bg-transparent border border-border rounded-md text-text-2 text-sm cursor-pointer hover:border-accent hover:text-accent transition-colors duration-100"
+          on:click={() => (addingCue = !addingCue)}
+        >+ Hot cue</button>
+      </div>
     </div>
 
     <!-- Waveform -->
@@ -84,11 +123,12 @@
         <div class="flex gap-1">
           {#each CUE_COLORS as c}
             <button
+              title="Cue color"
               type="button"
               class="w-3.5 h-3.5 rounded-full border-2 cursor-pointer p-0 transition-all {newCueColor === c ? 'border-text-1 scale-110' : 'border-transparent'}"
               style="background:{c}"
               on:click={() => (newCueColor = c)}
-            />
+            ></button>
           {/each}
         </div>
         <button type="submit" class="px-2.5 py-1 bg-accent text-white border-none rounded text-sm cursor-pointer">Add</button>

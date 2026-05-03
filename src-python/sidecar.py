@@ -46,13 +46,13 @@ def main():
         line = line.strip()
         if not line:
             continue
+        req_id = "unknown"
         try:
             request = json.loads(line)
             req_id = request.get("id", "unknown")
             data = handle(request)
             send({"id": req_id, "ok": True, "data": data})
         except Exception as e:
-            req_id = request.get("id", "unknown") if "request" in dir() else "unknown"
             send({"id": req_id, "ok": False, "error": str(e), "trace": traceback.format_exc()})
 
 

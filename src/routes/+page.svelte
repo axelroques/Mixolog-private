@@ -259,7 +259,11 @@
           {/if}
         </div>
 
-        <StudyPanel track={activeTrack} allTracks={libraryTracks} />
+        <StudyPanel 
+          track={activeTrack} 
+          allTracks={libraryTracks} 
+          onTrackUpdated={handleRefreshLibrary}
+        />
 
       </div>
     </div>

@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { Library, Track, TagDimension, Tag, HotCue } from "./types";
+import type { Library, Track, TagDimension, Tag, AnalysisResult, AnalysisBatchItem, HotCue } from "./types";
 
 export const db = {
 
@@ -50,6 +50,11 @@ export const db = {
   getTrackTags: (trackId: number) => invoke<number[]>("get_track_tags", { trackId }),
   toggleTrackTag: (trackId: number, tagId: number) =>
     invoke<boolean>("toggle_track_tag", { trackId, tagId }),
+
+  // Analysis
+  analyseTrack: (trackId: number) => invoke<AnalysisResult>("analyse_track", { trackId }),
+  analyseBatch: (trackIds: number[]) => invoke<AnalysisBatchItem[]>("analyse_batch", { trackIds }),
+  sidecarPing: () => invoke<boolean>("sidecar_ping"),
 
   // Hot cues
   getHotCues: (trackId: number) => invoke<HotCue[]>("get_hot_cues", { trackId }),

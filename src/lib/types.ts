@@ -22,6 +22,7 @@ export interface Track {
   duration_secs: number | null;
   favorite: boolean;
   waveform_data: string | null;
+  beats_data: string | null;
   added_at: string;
   tags?: number[];
 }
@@ -37,6 +38,24 @@ export interface TagDimension {
   id: number;
   name: string;
   tags: Tag[];
+}
+
+export interface AnalysisResult {
+  bpm: number;
+  key_note: string;
+  camelot: string;
+  key_confidence: number;
+  bpm_confidence: number;
+  duration_secs: number;
+  beats: number[];
+  waveform: number[];
+}
+
+export interface AnalysisBatchItem {
+  path: string;
+  ok: boolean;
+  data?: AnalysisResult;
+  error?: string;
 }
 
 export interface HotCue {
